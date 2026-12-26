@@ -1,0 +1,671 @@
+/* =========================================================
+   ملك شات — chat on the browser
+   accounts: Firebase Auth (email + password, same project as the game)
+   live messages: MQTT over WebSocket (same free public broker as the game)
+   history: retained snapshot per conversation on the broker + local copy
+   ========================================================= */
+const FB_CFG = {
+  apiKey: "AIzaSyDZw1PxEz-ifAm41w7KYxA4TZqPxISFm2c",
+  authDomain: "king-craft-81478.firebaseapp.com",
+  projectId: "king-craft-81478",
+  storageBucket: "king-craft-81478.firebasestorage.app",
+  messagingSenderId: "802780935772",
+  appId: "1:802780935772:web:2821439926b988d42b5899"
+};
+
+const MQTT_URL = 'wss://broker.hivemq.com:8884/mqtt';
+const NS = 'molkchat/v1';
+const LS_KEY = 'molkchat.v1';
+const HIST_CAP = 150;
+const PRES_TTL = 95000;
+
+firebase.initializeApp(FB_CFG);
+const auth = firebase.auth();
+
+/* ---------------- state ---------------- */
+let state = { me: { uid: '', name: '', user: '' }, convos: {} };
+let client = null, mqttUp = false;
+let openConv = null;                 // conversation id currently on screen
+let presence = {};                   // uid -> {t}
+let pendingUser = null;              // username waiting for a profile save
+let pendingProfile = null;           // {name,user} set at signup, applied once auth lands
+const subs = new Set();
+const snapTimers = {};
+
+/* ---------------- tiny helpers ---------------- */
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const rand = (n) => Math.random().toString(36).slice(2, 2 + n);
+const now = () => Date.now();
+const convIdOf = (a, b) => [a, b].sort().join('_');
+const timeStr = (ts) => new Date(ts).toLocaleTimeString('ar-EG-u-nu-latn', { hour: '2-digit', minute: '2-digit' });
+const dayStr = (ts) => {
+  const d = new Date(ts), t = new Date(), y = new Date(Date.now() - 864e5);
+  const same = (a, b) => a.toDateString() === b.toDateString();
+  if (same(d, t)) return 'النهاردة';
+  if (same(d, y)) return 'امبارح';
+  return d.toLocaleDateString('ar-EG-u-nu-latn', { day: 'numeric', month: 'long', year: 'numeric' });
+};
+function toast(msg, ms = 2600) {
+  let el = $('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.add('hidden'), ms);
+}
+
+/* ---------------- storage ---------------- */
+function saveState() {
+  try {
+    localStorage.setItem(LS_KEY, JSON.stringify({
+      me: { name: state.me.name, user: state.me.user },
+      convos: state.convos
+    }));
+  } catch (e) { }
+}
+function loadState() {
+  try {
+    const s = JSON.parse(localStorage.getItem(LS_KEY) || '{}');
+    if (s.me) { state.me.name = s.me.name || ''; state.me.user = s.me.user || ''; }
+    if (s.convos && typeof s.convos === 'object') state.convos = s.convos;
+  } catch (e) { }
+}
+function convoOf(id, create) {
+  if (!state.convos[id] && create) state.convos[id] = { peer: { uid: '', name: '', user: '' }, msgs: [], out: [], unread: 0, last: 0 };
+  return state.convos[id] || null;
+}
+
+/* ---------------- MQTT ---------------- */
+function connectMqtt() {
+  if (client) return;
+  client = mqtt.connect(MQTT_URL, {
+    clientId: 'mc_' + rand(12), clean: true, connectTimeout: 9000,
+    reconnectPeriod: 3000, keepalive: 30
+  });
+  client.on('connect', () => {
+    mqttUp = true;
+    subs.clear();
+    wireSubs();
+    publishPresence();
+    publishProfile();
+    flushOutbox();
+  });
+  client.on('close', () => { mqttUp = false; });
+  client.on('error', () => { });
+  client.on('message', onMqtt);
+}
+
+function sub(topic) {
+  if (!client || !mqttUp) return;
+  if (subs.has(topic)) return;
+  subs.add(topic);
+  client.subscribe(topic, { qos: 1 }, () => { });
+}
+
+function wireSubs() {
+  if (!uid()) return;
+  sub(NS + '/dir/i/' + uid());
+  Object.keys(state.convos).forEach(id => {
+    const c = state.convos[id];
+    sub(NS + '/dm/' + id);
+    sub(NS + '/h/' + id);
+    if (c.peer.uid) sub(NS + '/pres/' + c.peer.uid);
+  });
+}
+
+function publishPresence() {
+  if (!client || !mqttUp || !uid()) return;
+  client.publish(NS + '/pres/' + uid(), JSON.stringify({ on: 1, t: now() }), { qos: 0, retain: true });
+}
+
+/* one-shot read of a retained topic */
+function readRetained(topic, ms = 1400) {
+  return new Promise(resolve => {
+    if (!client || !mqttUp) return resolve(null);
+    let got = null, done = false;
+    const h = (t, p) => { if (t === topic && !done) { try { got = JSON.parse(p.toString() || 'null'); } catch (e) { } } };
+    client.on('message', h);
+    client.subscribe(topic, { qos: 1 });
+    setTimeout(() => { done = true; client.removeListener('message', h); resolve(got); }, ms);
+  });
+}
+
+function waitMqtt(ms = 6000) {
+  return new Promise(res => {
+    if (mqttUp) return res(true);
+    const t0 = now();
+    const iv = setInterval(() => {
+      if (mqttUp || now() - t0 > ms) { clearInterval(iv); res(mqttUp); }
+    }, 100);
+  });
+}
+
+/* a username -> {u,n} lookup, with retries (the free broker can drop a subscribe) */
+async function lookupUser(username) {
+  await waitMqtt();
+  for (let i = 0; i < 3; i++) {
+    const r = await readRetained(NS + '/dir/u/' + username, 1500);
+    if (r && r.u) return r;
+    await new Promise(x => setTimeout(x, 500));
+  }
+  return null;
+}
+
+function publishSnapshot(convId, immediate) {
+  const c = convoOf(convId);
+  if (!c) return;
+  clearTimeout(snapTimers[convId]);
+  const go = () => {
+    if (!client || !mqttUp) return;
+    const m = c.msgs.slice(-HIST_CAP).map(x => ({ id: x.id, f: x.f, n: x.n, k: x.k, x: x.x, ts: x.ts }));
+    client.publish(NS + '/h/' + convId, JSON.stringify({ m }), { qos: 1, retain: true });
+  };
+  if (immediate) go(); else snapTimers[convId] = setTimeout(go, 1200);
+}
+
+/* ---------------- auth ---------------- */
+function uid() { return state.me.uid; }
+
+auth.onAuthStateChanged(user => {
+  if (user) {
+    state.me.uid = user.uid;
+    if (user.displayName && !state.me.name) state.me.name = user.displayName;
+    afterLogin();
+  } else {
+    state.me.uid = '';
+    openConv = null;
+    $('fEmail').value = ''; $('fPass').value = ''; $('fName').value = ''; $('fUser').value = '';
+    setAuthMode('login');
+    show('auth');
+  }
+});
+
+async function afterLogin() {
+  show('list');
+  renderList();
+  wireSubs();
+  publishPresence();
+  flushOutbox();
+
+  if (pendingProfile) {
+    state.me.name = pendingProfile.name;
+    state.me.user = pendingProfile.user;
+    pendingProfile = null;
+    saveState();
+    publishProfile();
+    renderList();
+    return;
+  }
+
+  const prof = await readRetained(NS + '/dir/i/' + uid());
+  if (prof && prof.un) {
+    state.me.user = prof.un;
+    if (prof.n && !state.me.name) state.me.name = prof.n;
+    saveState();
+  } else if (state.me.user) {
+    publishProfile();
+  } else {
+    await new Promise(r => setTimeout(r, 900));
+    if (state.me.user) publishProfile();
+    else if (!pendingProfile) askUsername();
+  }
+  renderList();
+  if (pendingUser) { const u = pendingUser; pendingUser = null; startChatWithUser(u); }
+}
+
+function publishProfile() {
+  if (!client || !mqttUp || !uid() || !state.me.user) return;
+  const body = { u: uid(), n: state.me.name || state.me.user, t: now() };
+  client.publish(NS + '/dir/u/' + state.me.user, JSON.stringify(body), { qos: 1, retain: true });
+  client.publish(NS + '/dir/i/' + uid(), JSON.stringify({ un: state.me.user, n: body.n, t: now() }), { qos: 1, retain: true });
+}
+
+/* ---------------- screens ---------------- */
+function show(name) {
+  ['auth', 'list', 'chat'].forEach(s => {
+    const el = $(s);
+    el.classList.toggle('hidden', s !== name);
+  });
+  if (name !== 'chat') hidePanels();
+}
+
+function hidePanels() {
+  $('emojiPanel').classList.add('hidden');
+  $('stickerPanel').classList.add('hidden');
+}
+
+/* ---------------- auth form ---------------- */
+let authMode = 'login';
+function setAuthMode(mode) {
+  authMode = mode;
+  document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('on', x.dataset.tab === mode));
+  $('fName').classList.toggle('hide', mode !== 'signup');
+  $('fUser').classList.toggle('hide', mode !== 'signup');
+  $('authBtn').textContent = mode === 'signup' ? 'اعمل الحساب' : 'دخول';
+  $('fPass').setAttribute('autocomplete', mode === 'signup' ? 'new-password' : 'current-password');
+  $('authErr').textContent = '';
+}
+document.querySelectorAll('.tabs button').forEach(b => {
+  b.addEventListener('click', () => setAuthMode(b.dataset.tab));
+});
+
+$('authForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const email = $('fEmail').value.trim();
+  const pass = $('fPass').value;
+  const name = $('fName').value.trim();
+  const user = $('fUser').value.trim().toLowerCase();
+  const err = $('authErr');
+  err.textContent = '';
+  if (!email || !pass) { err.textContent = 'اكتب الإيميل والباسورد'; return; }
+  if (pass.length < 6) { err.textContent = 'الباسورد لازم ٦ حروف على الأقل'; return; }
+  $('authBtn').disabled = true;
+  try {
+    if (authMode === 'signup') {
+      if (!name) throw new Error('اكتب اسمك');
+      if (!/^[a-z0-9_]{3,16}$/.test(user)) throw new Error('اسم المستخدم ٣ لـ ١٦ حرف إنجليزي أو أرقام أو _');
+      const taken = await lookupUser(user);
+      if (taken && taken.u) throw new Error('اسم المستخدم ده محجوز، اختار غيره');
+      pendingProfile = { name: name, user: user };
+      const cred = await auth.createUserWithEmailAndPassword(email, pass);
+      try { await cred.user.updateProfile({ displayName: name }); } catch (e) { }
+      state.me.name = name; state.me.user = user;
+      saveState(); publishProfile();
+      renderList();
+    } else {
+      const cred = await auth.signInWithEmailAndPassword(email, pass);
+      if (cred.user.displayName && !state.me.name) { state.me.name = cred.user.displayName; saveState(); }
+    }
+  } catch (ex) {
+    err.textContent = authError(ex);
+  } finally {
+    $('authBtn').disabled = false;
+  }
+});
+
+function authError(ex) {
+  const c = (ex && ex.code) || '';
+  if (c === 'auth/invalid-email') return 'الإيميل مش صح';
+  if (c === 'auth/email-already-in-use') return 'الإيميل ده معمول بيه حساب قبل كده، سجل دخول';
+  if (c === 'auth/weak-password') return 'الباسورد ضعيف، خليه ٦ حروف على الأقل';
+  if (c === 'auth/user-not-found' || c === 'auth/wrong-password' || c === 'auth/invalid-credential' || c === 'auth/invalid-login-credentials') return 'الإيميل أو الباسورد غلط';
+  if (c === 'auth/too-many-requests') return 'محاولات كتير، استنى شوية وحاول تاني';
+  if (c === 'auth/network-request-failed') return 'النت قطع، حاول تاني';
+  return (ex && ex.message) ? ex.message : 'حصلت مشكلة، حاول تاني';
+}
+
+/* ---------------- list screen ---------------- */
+function convoArray() {
+  return Object.entries(state.convos)
+    .map(([id, c]) => ({ id, c }))
+    .filter(x => x.c.peer && x.c.peer.uid)
+    .sort((a, b) => (b.c.last || 0) - (a.c.last || 0));
+}
+
+function renderList() {
+  $('meName').textContent = state.me.name || 'أنا';
+  $('meAvatar').textContent = (state.me.name || 'أ').slice(0, 1).toUpperCase();
+  $('meUser').textContent = state.me.user ? '@' + state.me.user : 'اختار اسم المستخدم';
+  const wrap = $('convos');
+  const list = convoArray();
+  $('emptyList').classList.toggle('hidden', list.length > 0);
+  wrap.innerHTML = list.map(({ id, c }) => {
+    const last = c.msgs[c.msgs.length - 1];
+    const pv = !last ? 'ابدأ الكلام' : (last.k === 'sticker' ? '🏷️ ملصق' : last.x);
+    const mine = last && last.f === uid() ? 'أنت: ' : '';
+    return `<div class="convo" data-id="${esc(id)}">
+      <div class="avatar">${esc((c.peer.name || c.peer.user || '؟').slice(0, 1).toUpperCase())}</div>
+      <div class="mid">
+        <div class="nm">${esc(c.peer.name || c.peer.user)}</div>
+        <div class="pv">${esc(mine + pv)}</div>
+      </div>
+      <div class="rt">
+        <div class="tm">${last ? timeStr(last.ts) : ''}</div>
+        ${c.unread ? `<div class="badge">${c.unread}</div>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+  wrap.querySelectorAll('.convo').forEach(el => el.addEventListener('click', () => openChat(el.dataset.id)));
+}
+
+/* ---------------- new chat ---------------- */
+function askNewChat() {
+  openModal('محادثة جديدة', 'اكتب اسم المستخدم بتاع صاحبك (اللي عمل بيه حساب).', 'اسم المستخدم', '', async (val) => {
+    const u = val.trim().toLowerCase().replace(/^@/, '');
+    if (!/^[a-z0-9_]{3,16}$/.test(u)) { toast('اسم المستخدم ٣ لـ ١٦ حرف إنجليزي'); return false; }
+    return startChatWithUser(u);
+  });
+}
+
+async function startChatWithUser(username) {
+  if (!username) return false;
+  if (state.me.user && username === state.me.user) { toast('ده اسمك انت 😄'); return false; }
+  toast('بدور على ' + username + '…', 1400);
+  const found = await lookupUser(username);
+  if (!found || !found.u) { toast('مفيش حد بالاسم ده'); return false; }
+  if (found.u === uid()) { toast('ده انت'); return false; }
+  const id = convIdOf(uid(), found.u);
+  const c = convoOf(id, true);
+  c.peer = { uid: found.u, name: found.n || username, user: username };
+  saveState(); wireSubs();
+  openChat(id);
+  return true;
+}
+
+/* ---------------- chat screen ---------------- */
+function openChat(id) {
+  const c = convoOf(id);
+  if (!c) return;
+  openConv = id;
+  c.unread = 0;
+  saveState();
+  $('peerName').textContent = c.peer.name || c.peer.user || 'محادثة';
+  renderPresence();
+  renderChat();
+  show('chat');
+  hidePanels();
+  sub(NS + '/dm/' + id);
+  sub(NS + '/h/' + id);
+  if (c.peer.uid) sub(NS + '/pres/' + c.peer.uid);
+  publishPresence();
+  flushOutbox(id);
+  renderList();
+}
+
+function renderPresence() {
+  const c = openConv ? convoOf(openConv) : null;
+  const el = $('peerStat');
+  if (!c) { el.textContent = ''; return; }
+  const p = presence[c.peer.uid];
+  const on = p && (now() - p.t) < PRES_TTL;
+  el.textContent = on ? 'متصل دلوقتي' : ('@' + (c.peer.user || ''));
+  el.classList.toggle('on', !!on);
+}
+
+function renderChat() {
+  const c = convoOf(openConv);
+  const box = $('msgs');
+  if (!c) return;
+  const msgs = c.msgs;
+  if (!msgs.length) {
+    box.innerHTML = `<div id="noMsgs">مفيش رسايل لسه.<br>اكتب أول رسالة 👋</div>`;
+    return;
+  }
+  let html = '', lastDay = '';
+  msgs.forEach(m => {
+    const d = dayStr(m.ts);
+    if (d !== lastDay) { html += `<div class="day">${esc(d)}</div>`; lastDay = d; }
+    const mine = m.f === uid();
+    if (m.k === 'sticker') {
+      const s = stickerById(m.x);
+      html += `<div class="row ${mine ? 'me' : ''}"><div class="bub sticker">
+        <img src="${stickerSrc(m.x)}" alt="${esc(s ? s.label : 'sticker')}" draggable="false">
+        <div class="cap">${esc(s ? s.label : '')}</div>
+        <div class="mt">${timeStr(m.ts)}${mine ? (m.ack ? '<span class="tick">✓✓</span>' : '<span class="tick">✓</span>') : ''}</div>
+      </div></div>`;
+    } else {
+      html += `<div class="row ${mine ? 'me' : ''}"><div class="bub">${esc(m.x)}<span class="mt">${timeStr(m.ts)}${mine ? (m.ack ? '<span class="tick">✓✓</span>' : '<span class="tick">✓</span>') : ''}</span></div></div>`;
+    }
+  });
+  box.innerHTML = html;
+  box.scrollTop = box.scrollHeight;
+}
+
+/* ---------------- sending ---------------- */
+function sendMessage(kind, value) {
+  const c = convoOf(openConv);
+  if (!c || !client || !mqttUp) { toast('النت لسه بيوصل، حاول كمان لحظة'); return; }
+  const m = { id: rand(16), f: uid(), n: state.me.name || state.me.user, k: kind, x: value, ts: now() };
+  c.msgs.push(m);
+  c.last = m.ts;
+  c.out = (c.out || []).filter(Boolean);
+  c.out.push(m.id);
+  saveState();
+  renderChat();
+  renderList();
+  client.publish(NS + '/dm/' + openConv, JSON.stringify(m), { qos: 1 });
+  publishSnapshot(openConv, true);
+}
+
+function flushOutbox(onlyId) {
+  if (!client || !mqttUp || !uid()) return;
+  Object.entries(state.convos).forEach(([id, c]) => {
+    if (onlyId && id !== onlyId) return;
+    if (!c.out || !c.out.length) return;
+    const p = presence[c.peer.uid];
+    const online = p && (now() - p.t) < PRES_TTL;
+    if (!online && onlyId !== id) return;
+    c.out.slice().forEach(mid => {
+      const m = c.msgs.find(x => x.id === mid);
+      if (!m) return;
+      client.publish(NS + '/dm/' + id, JSON.stringify({ id: m.id, f: m.f, n: m.n, k: m.k, x: m.x, ts: m.ts }), { qos: 1 });
+    });
+  });
+}
+
+/* ---------------- inbound ---------------- */
+function onMqtt(topic, payload) {
+  if (!topic.startsWith(NS + '/')) return;
+  const parts = topic.split('/');
+  const kind = parts[2], id = parts[3];
+  let d = null;
+  try { d = JSON.parse(payload.toString() || 'null'); } catch (e) { return; }
+  if (!d) return;
+  if (kind === 'pres') { onPresence(id, d); return; }
+  if (kind === 'dm') { onDm(id, d); return; }
+  if (kind === 'h') { onSnap(id, d); return; }
+}
+
+function onPresence(peerUid, d) {
+  if (peerUid === uid()) return;
+  const was = presence[peerUid] && (now() - presence[peerUid].t) < PRES_TTL;
+  presence[peerUid] = { t: d.t || now(), on: !!d.on };
+  const isNow = (now() - presence[peerUid].t) < PRES_TTL;
+  if (openConv) {
+    const c = convoOf(openConv);
+    if (c && c.peer.uid === peerUid) renderPresence();
+  }
+  if (isNow && !was) flushOutbox();
+}
+
+function onDm(id, d) {
+  const c = convoOf(id, true);
+  if (d.ack) {
+    const m = c.msgs.find(x => x.id === d.ack);
+    if (m && !m.ack) { m.ack = 1; saveState(); if (openConv === id) renderChat(); }
+    c.out = (c.out || []).filter(x => x !== d.ack);
+    saveState();
+    return;
+  }
+  if (!d.id || !d.f) return;
+  if (c.msgs.some(x => x.id === d.id)) {
+    if (d.f !== uid() && client && mqttUp) client.publish(NS + '/dm/' + id, JSON.stringify({ ack: d.id }), { qos: 0 });
+    return;
+  }
+  // peer unknown (first message of a new conversation)
+  if (!c.peer.uid) {
+    c.peer = { uid: d.f, name: d.n || 'صاحبك', user: '' };
+    sub(NS + '/pres/' + d.f);
+    readRetained(NS + '/dir/i/' + d.f).then(p => {
+      if (p && p.un) { c.peer.user = p.un; if (p.n) c.peer.name = p.n; saveState(); renderList(); if (openConv === id) $('peerName').textContent = c.peer.name; }
+    });
+  }
+  const msg = { id: d.id, f: d.f, n: d.n || '', k: d.k === 'sticker' ? 'sticker' : 'text', x: String(d.x == null ? '' : d.x).slice(0, 2000), ts: d.ts || now(), ack: 1 };
+  c.msgs.push(msg);
+  c.msgs.sort((a, b) => a.ts - b.ts);
+  c.last = Math.max(c.last || 0, msg.ts);
+  if (d.f !== uid()) {
+    if (client && mqttUp) client.publish(NS + '/dm/' + id, JSON.stringify({ ack: d.id }), { qos: 0 });
+    if (openConv !== id) c.unread = (c.unread || 0) + 1;
+  }
+  saveState();
+  if (openConv === id) { renderChat(); renderPresence(); }
+  renderList();
+  publishSnapshot(id, true);
+}
+
+function onSnap(id, d) {
+  if (!d.m || !Array.isArray(d.m)) return;
+  const c = convoOf(id, true);
+  let changed = false;
+  d.m.forEach(m => {
+    if (!m || !m.id || !m.f) return;
+    if (c.msgs.some(x => x.id === m.id)) return;
+    c.msgs.push({ id: m.id, f: m.f, n: m.n || '', k: m.k === 'sticker' ? 'sticker' : 'text', x: String(m.x == null ? '' : m.x).slice(0, 2000), ts: m.ts || now(), ack: 1 });
+    if (!c.peer.uid && m.f !== uid()) {
+      c.peer = { uid: m.f, name: m.n || 'صاحبك', user: '' };
+      readRetained(NS + '/dir/i/' + m.f).then(p => { if (p && p.un) { c.peer.user = p.un; saveState(); renderList(); } });
+    }
+    changed = true;
+  });
+  if (!changed) return;
+  c.msgs.sort((a, b) => a.ts - b.ts);
+  c.last = c.msgs.length ? c.msgs[c.msgs.length - 1].ts : 0;
+  saveState();
+  if (openConv === id) renderChat();
+  renderList();
+}
+
+/* ---------------- composer ---------------- */
+$('btnSend').addEventListener('click', () => {
+  const el = $('inp');
+  const txt = el.value.trim();
+  if (!txt) return;
+  sendMessage('text', txt.slice(0, 2000));
+  el.value = '';
+  el.style.height = 'auto';
+  el.focus();
+});
+$('inp').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && window.innerWidth > 700) { e.preventDefault(); $('btnSend').click(); }
+});
+$('inp').addEventListener('input', (e) => {
+  const el = e.target;
+  el.style.height = 'auto';
+  el.style.height = Math.min(el.scrollHeight, 110) + 'px';
+});
+$('btnBack').addEventListener('click', () => {
+  openConv = null;
+  show('list');
+  renderList();
+});
+$('btnNew').addEventListener('click', askNewChat);
+$('btnOut').addEventListener('click', async () => {
+  if (!confirm('تخرج من الحساب؟')) return;
+  await auth.signOut();
+});
+$('btnShare').addEventListener('click', async () => {
+  const link = location.origin + location.pathname + (state.me.user ? '?u=' + state.me.user : '');
+  const txt = state.me.user
+    ? `تعالى نكلم بعض على ملك شات 💬\nاسم المستخدم بتاعي: ${state.me.user}\n${link}`
+    : link;
+  try {
+    if (navigator.share) await navigator.share({ text: txt });
+    else { await navigator.clipboard.writeText(txt); toast('اتنسخ ✅'); }
+  } catch (e) { }
+});
+$('peerName').parentElement.addEventListener('click', () => {
+  const c = openConv ? convoOf(openConv) : null;
+  if (c && c.peer.user) { navigator.clipboard && navigator.clipboard.writeText('@' + c.peer.user); toast('@' + c.peer.user + ' اتنسخ'); }
+});
+
+/* ---------------- emoji + stickers ---------------- */
+const EMOJI = {
+  'وجوه': ['😀','😃','😄','😁','😆','😅','😂','🤣','😊','😇','🙂','🙃','😉','😌','😍','🥰','😘','😗','😙','😚','😋','😛','😝','😜','🤪','🤨','🧐','🤓','😎','🥳','😏','😒','😞','😔','😟','😕','🙁','☹️','😣','😖','😫','😩','🥺','😢','😭','😤','😠','😡','🤬','🤯','😳','🥵','🥶','😱','😨','😰','😥','😓','🤗','🤔','🤭','🤫','🤥','😶','😐','😑','😬','🙄','😯','😦','😧','😮','😲','🥱','😴','🤤','😪','😵','🤐','🥴','🤢','🤮','🤧','😷','🤒','🤕'],
+  'إيدين': ['👍','👎','👌','✌️','🤞','🤟','🤘','🤙','👈','👉','👆','👇','☝️','✋','🤚','🖐️','🖖','👋','🤝','🙏','💪','👏','🙌','👐','🤲','🤜','🤛','✊','👊','🫶','💅'],
+  'قلوب': ['❤️','🧡','💛','💚','💙','💜','🖤','🤍','🤎','💔','❣️','💕','💞','💓','💗','💖','💘','💝','💟','♥️','💋','🔥','✨','⭐','🌟','💫','💥','💯'],
+  'حيوانات': ['🐶','🐱','🐭','🐹','🐰','🦊','🐻','🐼','🐨','🐯','🦁','🐮','🐷','🐸','🐵','🐔','🐧','🐦','🦅','🦉','🐺','🐗','🐴','🦄','🐝','🦋','🐌','🐞','🐢','🐍','🦖','🐙','🦈','🐬','🐳','🐊','🦂','🦀','🐠'],
+  'أكل': ['🍏','🍎','🍐','🍊','🍋','🍌','🍉','🍇','🍓','🫐','🍒','🍑','🥭','🍍','🥥','🥝','🍅','🍆','🥑','🥦','🍞','🧀','🍗','🍖','🍔','🍟','🍕','🌭','🥙','🌮','🌯','🍜','🍝','🍲','🍛','🍣','🍤','🍩','🍪','🎂','🍰','🧁','🍫','🍬','🍭','🍦','☕','🍵','🧃','🥤','🧊'],
+  'حاجات': ['⚽','🏀','🎮','🎯','🏆','🥇','🎧','🎵','📱','💻','⌚','📷','💡','🔋','💰','🎁','🎈','🎉','🎊','🚗','🏍️','✈️','🚀','🛸','🏠','🌍','🌙','☀️','🌈','⚡','❄️','🌊','🌵','🌴','🌸','🌹','🍀','👑','💎','🔫','🛡️','⚔️','🕹️','🧸','👻','💀','🤖','👽','🎃']
+};
+
+function buildEmojiPanel() {
+  const p = $('emojiPanel');
+  p.innerHTML = `<div class="ph"><span>إيموجي</span><button id="emojiClose">قفل</button></div>` +
+    Object.entries(EMOJI).map(([cat, list]) =>
+      `<div class="cat">${esc(cat)}</div>
+       <div class="egrid">${list.map(e => `<button data-e="${esc(e)}">${e}</button>`).join('')}</div>`
+    ).join('');
+  p.querySelector('#emojiClose').addEventListener('click', () => p.classList.add('hidden'));
+  p.querySelectorAll('.egrid button').forEach(b => b.addEventListener('click', () => {
+    const inp = $('inp');
+    const at = inp.selectionStart || inp.value.length;
+    inp.value = inp.value.slice(0, at) + b.dataset.e + inp.value.slice(at);
+    inp.focus();
+    inp.selectionStart = inp.selectionEnd = at + b.dataset.e.length;
+  }));
+}
+
+function buildStickerPanel() {
+  const p = $('stickerPanel');
+  p.innerHTML = `<div class="ph"><span>ملصقات</span><button id="stickerClose">قفل</button></div>
+    <div class="sgrid">${STICKERS.map(s => `<button data-s="${esc(s.id)}"><img src="${stickerSrc(s.id)}" alt=""><span>${esc(s.label)}</span></button>`).join('')}</div>`;
+  p.querySelector('#stickerClose').addEventListener('click', () => p.classList.add('hidden'));
+  p.querySelectorAll('.sgrid button').forEach(b => b.addEventListener('click', () => {
+    sendMessage('sticker', b.dataset.s);
+    p.classList.add('hidden');
+  }));
+}
+
+$('btnEmoji').addEventListener('click', () => {
+  const open = !$('emojiPanel').classList.contains('hidden');
+  hidePanels();
+  if (!open) { $('emojiPanel').classList.remove('hidden'); $('btnEmoji').classList.add('on'); }
+  $('btnEmoji').classList.toggle('on', !open);
+});
+$('btnSticker').addEventListener('click', () => {
+  const open = !$('stickerPanel').classList.contains('hidden');
+  hidePanels();
+  if (!open) { $('stickerPanel').classList.remove('hidden'); $('btnSticker').classList.add('on'); }
+  $('btnSticker').classList.toggle('on', !open);
+});
+
+/* ---------------- modal ---------------- */
+function openModal(title, text, placeholder, value, onSubmit) {
+  $('mTitle').textContent = title;
+  $('mText').textContent = text;
+  $('mInput').placeholder = placeholder || '';
+  $('mInput').value = value || '';
+  $('modal').classList.remove('hidden');
+  setTimeout(() => $('mInput').focus(), 60);
+  const close = () => $('modal').classList.add('hidden');
+  $('mCancel').onclick = close;
+  $('mOk').onclick = async () => {
+    $('mOk').disabled = true;
+    let ok = false;
+    try { ok = await onSubmit($('mInput').value); } catch (e) { toast('حصلت مشكلة'); }
+    $('mOk').disabled = false;
+    if (ok !== false) close();
+  };
+  $('mInput').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); $('mOk').click(); } };
+}
+
+function askUsername() {
+  openModal('اسم المستخدم', 'اختار اسم يبقى حسابك على ملك شات. أصحابك هيكلموك بيه.', 'مثال: adam_11', state.me.user || '', async (val) => {
+    const u = val.trim().toLowerCase();
+    if (!/^[a-z0-9_]{3,16}$/.test(u)) { toast('٣ لـ ١٦ حرف إنجليزي أو أرقام أو _'); return false; }
+    const taken = await lookupUser(u);
+    if (taken && taken.u && taken.u !== uid()) { toast('الاسم ده محجوز'); return false; }
+    state.me.user = u;
+    saveState(); publishProfile(); renderList();
+    return true;
+  });
+}
+
+/* ---------------- boot ---------------- */
+(function boot() {
+  loadState();
+  buildEmojiPanel();
+  buildStickerPanel();
+  connectMqtt();
+  const u = new URLSearchParams(location.search).get('u');
+  if (u) pendingUser = u.trim().toLowerCase();
+
+  setInterval(() => {
+    if (document.visibilityState === 'visible') publishPresence();
+  }, 30000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') { publishPresence(); flushOutbox(); }
+  });
+  setInterval(() => { if (openConv) renderPresence(); }, 20000);
+})();

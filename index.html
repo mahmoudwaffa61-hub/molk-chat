@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1">
+<meta name="theme-color" content="#0b141a">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="icon" href="icon-192.png">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="description" content="ملك شات: شات سريع على المتصفح، رسايل بتوصل في نفس اللحظة، إيموجي وملصقات.">
+<title>ملك شات</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- ===== auth ===== -->
+  <section id="auth" class="screen">
+    <div class="logo">💬</div>
+    <h1>ملك شات</h1>
+    <div class="sub">شات على المتصفح · رسايل في نفس اللحظة</div>
+    <div class="card">
+      <div class="tabs">
+        <button data-tab="login" class="on">دخول</button>
+        <button data-tab="signup">حساب جديد</button>
+      </div>
+      <form id="authForm">
+        <input id="fName" class="hide" type="text" placeholder="اسمك" autocomplete="name">
+        <input id="fUser" class="hide" type="text" placeholder="اسم المستخدم (إنجليزي، زي adam_11)" autocapitalize="none" autocomplete="username">
+        <input id="fEmail" type="email" placeholder="الإيميل" autocapitalize="none" autocomplete="email" inputmode="email">
+        <input id="fPass" type="password" placeholder="الباسورد" autocomplete="current-password">
+        <div id="authErr" class="err"></div>
+        <button type="submit" id="authBtn" class="btn">دخول</button>
+      </form>
+      <div class="hint">الحساب بإيميل وباسورد بس. مفيش تأكيد إيميل ولا رقم تليفون.</div>
+    </div>
+  </section>
+
+  <!-- ===== chats list ===== -->
+  <section id="list" class="screen hidden">
+    <header>
+      <div class="avatar" id="meAvatar">أ</div>
+      <div class="grow">
+        <div class="who" id="meName">أنا</div>
+        <div class="who"><small id="meUser">@</small></div>
+      </div>
+      <button class="iconbtn sm" id="btnShare" title="شارك">🔗</button>
+      <button class="iconbtn sm txt" id="btnOut" title="خروج">خروج</button>
+      <button class="iconbtn green" id="btnNew" title="محادثة جديدة">＋</button>
+    </header>
+    <div id="convos"></div>
+    <div id="emptyList">
+      <b>مفيش محادثات لسه</b>
+      دوس ＋ واكتب اسم المستخدم بتاع صاحبك،<br>أو ابعتله اللينك بتاعك من زرار 🔗
+    </div>
+  </section>
+
+  <!-- ===== chat ===== -->
+  <section id="chat" class="screen hidden">
+    <header>
+      <button class="iconbtn sm" id="btnBack">›</button>
+      <div class="peer">
+        <b id="peerName">محادثة</b>
+        <span id="peerStat"></span>
+      </div>
+    </header>
+    <div id="msgs"></div>
+    <div id="emojiPanel" class="panel hidden"></div>
+    <div id="stickerPanel" class="panel hidden"></div>
+    <div id="composer">
+      <button class="cbtn" id="btnEmoji" title="إيموجي">😊</button>
+      <button class="cbtn" id="btnSticker" title="ملصقات"><svg viewBox="0 0 24 24"><path d="M12 3h6a3 3 0 0 1 3 3v6l-9 9H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h6z"/><path d="M21 12h-6a3 3 0 0 0-3 3v6"/></svg></button>
+      <textarea id="inp" rows="1" placeholder="اكتب رسالة" enterkeyhint="send"></textarea>
+      <button class="cbtn" id="btnSend" title="ابعت">➤</button>
+    </div>
+  </section>
+
+  <!-- ===== modal ===== -->
+  <div id="modal" class="hidden">
+    <div class="card">
+      <h3 id="mTitle">عنوان</h3>
+      <p id="mText">نص</p>
+      <input id="mInput" type="text" autocapitalize="none" autocomplete="off">
+      <div class="row2">
+        <button class="btn ghost" id="mCancel">إلغاء</button>
+        <button class="btn" id="mOk">تم</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+</div>
+
+<script src="mqtt.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/11.6.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/11.6.0/firebase-auth-compat.js"></script>
+<script src="stickers.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
