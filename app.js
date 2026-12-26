@@ -19,6 +19,14 @@ const LS_KEY = 'molkchat.v1';
 const HIST_CAP = 150;
 const PRES_TTL = 95000;
 
+/* ---- AI Chat bot ---- */
+const BOT_UID = 'ai-chat';
+const BOT_NAME = 'AI Chat';
+const AI_KEY_LS = 'molkchat.aikey';
+const AI_MODEL_LS = 'molkchat.aimodel';
+const GEMINI = 'https://generativelanguage.googleapis.com/v1beta';
+const AI_SYS = 'انت "AI Chat"، بوت ذكاء اصطناعي جوه تطبيق شات اسمه ملك شات، لمستخدمين مصريين. رد دايماً بالعربي المصري، بأسلوب ودود وقصير وواضح. خلي الردود في حدود ٣ جمل إلا لو المستخدم طلب تفاصيل. متقولش انك ChatGPT ولا تذكر شركة معينة.';
+
 firebase.initializeApp(FB_CFG);
 const auth = firebase.auth();
 
@@ -70,6 +78,16 @@ function loadState() {
     if (s.convos && typeof s.convos === 'object') state.convos = s.convos;
   } catch (e) { }
 }
+const aiKey = () => { try { return localStorage.getItem(AI_KEY_LS) || ''; } catch (e) { return ''; } };
+const convIsBot = (id) => String(id).split('_').includes(BOT_UID);
+function botConvo(create) {
+  if (!uid()) return null;
+  const id = convIdOf(uid(), BOT_UID);
+  const c = convoOf(id, create);
+  if (c) c.peer = { uid: BOT_UID, name: BOT_NAME, user: 'ai' };
+  return c ? { id: id, c: c } : null;
+}
+
 function convoOf(id, create) {
   if (!state.convos[id] && create) state.convos[id] = { peer: { uid: '', name: '', user: '' }, msgs: [], out: [], unread: 0, last: 0 };
   return state.convos[id] || null;
@@ -308,13 +326,20 @@ function renderList() {
   $('meUser').textContent = state.me.user ? '@' + state.me.user : 'اختار اسم المستخدم';
   const wrap = $('convos');
   const list = convoArray();
+  const bot = botConvo(true);
+  if (bot) {
+    const hit = list.find(x => x.id === bot.id);
+    if (hit) hit.bot = true;
+    else list.unshift({ id: bot.id, c: bot.c, bot: true });
+    list.sort((a, b) => (b.bot ? 1 : 0) - (a.bot ? 1 : 0) || (b.c.last || 0) - (a.c.last || 0));
+  }
   $('emptyList').classList.toggle('hidden', list.length > 0);
-  wrap.innerHTML = list.map(({ id, c }) => {
+  wrap.innerHTML = list.map(({ id, c, bot: isBot }) => {
     const last = c.msgs[c.msgs.length - 1];
     const pv = !last ? 'ابدأ الكلام' : (last.k === 'sticker' ? '🏷️ ملصق' : last.x);
     const mine = last && last.f === uid() ? 'أنت: ' : '';
     return `<div class="convo" data-id="${esc(id)}">
-      <div class="avatar">${esc((c.peer.name || c.peer.user || '؟').slice(0, 1).toUpperCase())}</div>
+      <div class="avatar${isBot ? ' bot' : ''}">${isBot ? 'AI' : esc((c.peer.name || c.peer.user || '؟').slice(0, 1).toUpperCase())}</div>
       <div class="mid">
         <div class="nm">${esc(c.peer.name || c.peer.user)}</div>
         <div class="pv">${esc(mine + pv)}</div>
@@ -370,12 +395,19 @@ function openChat(id) {
   publishPresence();
   flushOutbox(id);
   renderList();
+  if (convIsBot(id) && !aiKey()) setTimeout(askAiKey, 500);
 }
 
 function renderPresence() {
   const c = openConv ? convoOf(openConv) : null;
   const el = $('peerStat');
   if (!c) { el.textContent = ''; return; }
+  if (convIsBot(openConv)) {
+    const busy = !!typing[openConv];
+    el.textContent = busy ? 'بيكتب…' : (aiKey() ? 'شات ذكي · جاهز' : 'محتاج مفتاح جوجل');
+    el.classList.toggle('on', !!aiKey());
+    return;
+  }
   const p = presence[c.peer.uid];
   const on = p && (now() - p.t) < PRES_TTL;
   el.textContent = on ? 'متصل دلوقتي' : ('@' + (c.peer.user || ''));
@@ -386,12 +418,16 @@ function renderChat() {
   const c = convoOf(openConv);
   const box = $('msgs');
   if (!c) return;
+  const isBot = convIsBot(openConv);
   const msgs = c.msgs;
-  if (!msgs.length) {
-    box.innerHTML = `<div id="noMsgs">مفيش رسايل لسه.<br>اكتب أول رسالة 👋</div>`;
-    return;
+  let html = '';
+  if (isBot) {
+    html += `<div class="keybar"><button id="keyBarBtn">${aiKey() ? '🔑 مفتاح جوجل متسجل · تغيير' : '🔑 حط مفتاح جوجل عشان AI Chat يرد'}</button></div>`;
   }
-  let html = '', lastDay = '';
+  if (!msgs.length) {
+    html += `<div id="noMsgs">${isBot ? 'اسأل AI Chat أي حاجة، هو بيرد هنا زي أي حد تاني.' : 'مفيش رسايل لسه.<br>اكتب أول رسالة 👋'}</div>`;
+  }
+  let lastDay = '';
   msgs.forEach(m => {
     const d = dayStr(m.ts);
     if (d !== lastDay) { html += `<div class="day">${esc(d)}</div>`; lastDay = d; }
@@ -407,7 +443,12 @@ function renderChat() {
       html += `<div class="row ${mine ? 'me' : ''}"><div class="bub">${esc(m.x)}<span class="mt">${timeStr(m.ts)}${mine ? (m.ack ? '<span class="tick">✓✓</span>' : '<span class="tick">✓</span>') : ''}</span></div></div>`;
     }
   });
+  if (typing[openConv]) {
+    html += `<div class="row"><div class="bub typingbub">بيكتب<span class="dots"><i>.</i><i>.</i><i>.</i></span></div></div>`;
+  }
   box.innerHTML = html;
+  const kb = box.querySelector('#keyBarBtn');
+  if (kb) kb.addEventListener('click', askAiKey);
   box.scrollTop = box.scrollHeight;
 }
 
@@ -425,6 +466,7 @@ function sendMessage(kind, value) {
   renderList();
   client.publish(NS + '/dm/' + openConv, JSON.stringify(m), { qos: 1 });
   publishSnapshot(openConv, true);
+  if (convIsBot(openConv) && kind === 'text') aiReply(openConv);
 }
 
 function flushOutbox(onlyId) {
@@ -502,6 +544,7 @@ function onDm(id, d) {
   if (openConv === id) { renderChat(); renderPresence(); }
   renderList();
   publishSnapshot(id, true);
+  if (convIsBot(id) && d.f !== BOT_UID && aiKey()) aiReply(id);
 }
 
 function onSnap(id, d) {
@@ -523,6 +566,93 @@ function onSnap(id, d) {
   c.last = c.msgs.length ? c.msgs[c.msgs.length - 1].ts : 0;
   saveState();
   if (openConv === id) renderChat();
+  renderList();
+}
+
+/* ---------------- AI Chat bot ---------------- */
+const typing = {};
+const aiBusy = {};
+
+async function aiModel(key) {
+  const cached = localStorage.getItem(AI_MODEL_LS);
+  if (cached) return cached;
+  const r = await fetch(GEMINI + '/models?key=' + encodeURIComponent(key));
+  const d = await r.json();
+  if (!r.ok) throw new Error((d.error && d.error.message) || ('HTTP ' + r.status));
+  const models = (d.models || []).filter(m => (m.supportedGenerationMethods || []).indexOf('generateContent') >= 0);
+  if (!models.length) throw new Error('no model');
+  const pick = models.find(m => /2\.5-flash/.test(m.name)) || models.find(m => /flash/.test(m.name)) || models[0];
+  const name = pick.name.replace(/^models\//, '');
+  localStorage.setItem(AI_MODEL_LS, name);
+  return name;
+}
+
+function askAiKey() {
+  openModal('مفتاح AI Chat',
+    'الصق مفتاح جوجل هنا مرة واحدة. بتجيبه مجاناً من aistudio.google.com/apikey (بحساب جوجل، من غير بطاقة). المفتاح بيتخزن على الجهاز ده بس ومش بيتبعت لحد.',
+    'AIza…', '', async (val) => {
+      const k = val.trim();
+      if (k.length < 20) { toast('المفتاح قصير، اتأكد إنك نسخته كله'); return false; }
+      try {
+        localStorage.removeItem(AI_MODEL_LS);
+        await aiModel(k);
+      } catch (e) {
+        toast('المفتاح مش مقبول، اتأكد منه وحاول تاني');
+        return false;
+      }
+      try { localStorage.setItem(AI_KEY_LS, k); } catch (e) { }
+      toast('تمام، AI Chat جاهز');
+      if (openConv) { renderChat(); renderPresence(); }
+      const c = openConv ? convoOf(openConv) : null;
+      if (c && convIsBot(openConv) && c.msgs.length) aiReply(openConv);
+      return true;
+    });
+}
+
+async function aiReply(id) {
+  if (aiBusy[id]) return;
+  const key = aiKey();
+  const c = convoOf(id);
+  if (!key || !c) return;
+  const thread = c.msgs.filter(m => m.k === 'text' && String(m.x || '').trim()).slice(-14);
+  if (!thread.length) return;
+  aiBusy[id] = true;
+  typing[id] = true;
+  if (openConv === id) { renderChat(); renderPresence(); }
+  let out = '';
+  try {
+    const model = await aiModel(key);
+    const contents = thread.map(m => ({ role: m.f === BOT_UID ? 'model' : 'user', parts: [{ text: m.x }] }));
+    const res = await fetch(GEMINI + '/models/' + model + ':generateContent?key=' + encodeURIComponent(key), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: AI_SYS }] },
+        contents: contents,
+        generationConfig: { temperature: 0.9, maxOutputTokens: 600 }
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + res.status));
+    const cand = (data.candidates || [])[0] || {};
+    const parts = (cand.content && cand.content.parts) || [];
+    out = parts.map(p => p.text || '').join('').trim();
+    if (!out) throw new Error('empty');
+  } catch (e) {
+    out = 'معلش، مش قادر أرد دلوقتي. جرب تاني كمان شوية.';
+  }
+  aiBusy[id] = false;
+  typing[id] = false;
+  const reply = { id: rand(16), f: BOT_UID, n: BOT_NAME, k: 'text', x: out.slice(0, 2000), ts: now(), ack: 1 };
+  const cc = convoOf(id);
+  if (cc) {
+    cc.msgs.push(reply);
+    cc.last = reply.ts;
+    saveState();
+    if (client && mqttUp) client.publish(NS + '/dm/' + id, JSON.stringify(reply), { qos: 1 });
+    publishSnapshot(id, true);
+  }
+  if (openConv === id) { renderChat(); renderPresence(); }
   renderList();
 }
 

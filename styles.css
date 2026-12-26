@@ -60,6 +60,7 @@ header .who small{display:block;font-weight:500;color:#8696a0;font-size:12px;mar
 #convos{flex:1;overflow-y:auto;overscroll-behavior:contain}
 .convo{display:flex;gap:12px;align-items:center;padding:12px 14px;border-bottom:1px solid #16232b;cursor:pointer}
 .convo:active{background:#16232b}
+.avatar.bot{background:linear-gradient(145deg,#a78bfa,#6d28d9);color:#1b1035;font-size:13px;font-weight:900;letter-spacing:.4px}
 .avatar{
   width:46px;height:46px;border-radius:50%;flex:0 0 auto;display:grid;place-items:center;
   font-weight:800;font-size:18px;color:#04220f;background:linear-gradient(145deg,#25d366,#128c7e);
@@ -92,6 +93,14 @@ header .who small{display:block;font-weight:500;color:#8696a0;font-size:12px;mar
 .row.me .bub{background:#005c4b}
 .bub .mt{font-size:10.5px;color:rgba(233,237,239,.55);margin-inline-start:8px;float:inline-end;margin-top:4px;white-space:nowrap}
 .bub.sticker,.row.me .bub.sticker{background:transparent;padding:0}
+.keybar{display:flex;justify-content:center;margin:2px 0 10px}
+.keybar button{border:1px dashed #2f4a52;background:#16232b;color:#9fb0b8;font-family:inherit;font-size:12.5px;padding:8px 14px;border-radius:999px;cursor:pointer}
+.keybar button:active{background:#1f2c33}
+.bub.typingbub{background:#202c33;color:#8696a0;font-size:14px}
+.dots i{font-style:normal;animation:blink 1.2s infinite}
+.dots i:nth-child(2){animation-delay:.2s}
+.dots i:nth-child(3){animation-delay:.4s}
+@keyframes blink{0%,60%,100%{opacity:.2}30%{opacity:1}}
 .bub.sticker img{width:170px;height:170px;display:block;border-radius:16px}
 .bub.sticker .cap{
   margin-top:6px;text-align:center;font-size:13px;font-weight:800;color:#e9edef;
