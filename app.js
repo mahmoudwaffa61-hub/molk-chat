@@ -78,6 +78,40 @@ function loadState() {
     if (s.convos && typeof s.convos === 'object') state.convos = s.convos;
   } catch (e) { }
 }
+/* ---- my own stickers (kept on this device, sent inside the message) ---- */
+const MY_LS = 'molkchat.mystickers';
+function myStickers() {
+  try { const a = JSON.parse(localStorage.getItem(MY_LS) || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; }
+}
+function saveMyStickers(list) {
+  try { localStorage.setItem(MY_LS, JSON.stringify(list)); return true; }
+  catch (e) { toast('مساحة التخزين امتلت، امسح ملصق قديم الأول'); return false; }
+}
+function makeSticker(file) {
+  return new Promise((resolve, reject) => {
+    if (!file || !/^image\//.test(file.type)) return reject(new Error('not an image'));
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const S = 300;
+        const cv = document.createElement('canvas');
+        cv.width = S; cv.height = S;
+        const ctx = cv.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, S, S);
+        const scale = Math.max(S / img.width, S / img.height);
+        const w = img.width * scale, h = img.height * scale;
+        ctx.drawImage(img, (S - w) / 2, (S - h) / 2, w, h);
+        URL.revokeObjectURL(url);
+        resolve(cv.toDataURL('image/jpeg', 0.7));
+      } catch (e) { reject(e); }
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('bad image')); };
+    img.src = url;
+  });
+}
+
 const aiKey = () => { try { return localStorage.getItem(AI_KEY_LS) || ''; } catch (e) { return ''; } };
 const convIsBot = (id) => String(id).split('_').includes(BOT_UID);
 function botConvo(create) {
@@ -175,8 +209,20 @@ function publishSnapshot(convId, immediate) {
   clearTimeout(snapTimers[convId]);
   const go = () => {
     if (!client || !mqttUp) return;
-    const m = c.msgs.slice(-HIST_CAP).map(x => ({ id: x.id, f: x.f, n: x.n, k: x.k, x: x.x, ts: x.ts }));
-    client.publish(NS + '/h/' + convId, JSON.stringify({ m }), { qos: 1, retain: true });
+    let kept = 0;
+    const m = c.msgs.slice(-HIST_CAP).map(x => {
+      const o = { id: x.id, f: x.f, n: x.n, k: x.k, x: x.x, ts: x.ts };
+      if (x.i) { if (kept < 8) { o.i = x.i; kept++; } else { o.x = 'custom'; } }
+      return o;
+    });
+    let payload = JSON.stringify({ m });
+    while (payload.length > 200000) {
+      const withImg = m.filter(o => o.i).pop();
+      if (!withImg) break;
+      delete withImg.i; withImg.x = 'custom';
+      payload = JSON.stringify({ m });
+    }
+    client.publish(NS + '/h/' + convId, payload, { qos: 1, retain: true });
   };
   if (immediate) go(); else snapTimers[convId] = setTimeout(go, 1200);
 }
@@ -434,9 +480,11 @@ function renderChat() {
     const mine = m.f === uid();
     if (m.k === 'sticker') {
       const s = stickerById(m.x);
+      const imgSrc = m.i ? m.i : stickerSrc(m.x);
+      const capHtml = m.i ? '' : `<div class="cap">${esc(s ? s.label : 'ملصق')}</div>`;
       html += `<div class="row ${mine ? 'me' : ''}"><div class="bub sticker">
-        <img src="${stickerSrc(m.x)}" alt="${esc(s ? s.label : 'sticker')}" draggable="false">
-        <div class="cap">${esc(s ? s.label : '')}</div>
+        <img src="${imgSrc}" alt="ملصق" draggable="false">
+        ${capHtml}
         <div class="mt">${timeStr(m.ts)}${mine ? (m.ack ? '<span class="tick">✓✓</span>' : '<span class="tick">✓</span>') : ''}</div>
       </div></div>`;
     } else {
@@ -453,10 +501,10 @@ function renderChat() {
 }
 
 /* ---------------- sending ---------------- */
-function sendMessage(kind, value) {
+function sendMessage(kind, value, extra) {
   const c = convoOf(openConv);
   if (!c || !client || !mqttUp) { toast('النت لسه بيوصل، حاول كمان لحظة'); return; }
-  const m = { id: rand(16), f: uid(), n: state.me.name || state.me.user, k: kind, x: value, ts: now() };
+  const m = Object.assign({ id: rand(16), f: uid(), n: state.me.name || state.me.user, k: kind, x: value, ts: now() }, extra || {});
   c.msgs.push(m);
   c.last = m.ts;
   c.out = (c.out || []).filter(Boolean);
@@ -480,7 +528,9 @@ function flushOutbox(onlyId) {
     c.out.slice().forEach(mid => {
       const m = c.msgs.find(x => x.id === mid);
       if (!m) return;
-      client.publish(NS + '/dm/' + id, JSON.stringify({ id: m.id, f: m.f, n: m.n, k: m.k, x: m.x, ts: m.ts }), { qos: 1 });
+      const outMsg = { id: m.id, f: m.f, n: m.n, k: m.k, x: m.x, ts: m.ts };
+      if (m.i) outMsg.i = m.i;
+      client.publish(NS + '/dm/' + id, JSON.stringify(outMsg), { qos: 1 });
     });
   });
 }
@@ -533,6 +583,7 @@ function onDm(id, d) {
     });
   }
   const msg = { id: d.id, f: d.f, n: d.n || '', k: d.k === 'sticker' ? 'sticker' : 'text', x: String(d.x == null ? '' : d.x).slice(0, 2000), ts: d.ts || now(), ack: 1 };
+  if (typeof d.i === 'string' && d.i.slice(0, 11) === 'data:image/' && d.i.length < 90000) msg.i = d.i;
   c.msgs.push(msg);
   c.msgs.sort((a, b) => a.ts - b.ts);
   c.last = Math.max(c.last || 0, msg.ts);
@@ -554,7 +605,9 @@ function onSnap(id, d) {
   d.m.forEach(m => {
     if (!m || !m.id || !m.f) return;
     if (c.msgs.some(x => x.id === m.id)) return;
-    c.msgs.push({ id: m.id, f: m.f, n: m.n || '', k: m.k === 'sticker' ? 'sticker' : 'text', x: String(m.x == null ? '' : m.x).slice(0, 2000), ts: m.ts || now(), ack: 1 });
+    const sm = { id: m.id, f: m.f, n: m.n || '', k: m.k === 'sticker' ? 'sticker' : 'text', x: String(m.x == null ? '' : m.x).slice(0, 2000), ts: m.ts || now(), ack: 1 };
+    if (typeof m.i === 'string' && m.i.slice(0, 11) === 'data:image/' && m.i.length < 90000) sm.i = m.i;
+    c.msgs.push(sm);
     if (!c.peer.uid && m.f !== uid()) {
       c.peer = { uid: m.f, name: m.n || 'صاحبك', user: '' };
       readRetained(NS + '/dir/i/' + m.f).then(p => { if (p && p.un) { c.peer.user = p.un; saveState(); renderList(); } });
@@ -728,14 +781,66 @@ function buildEmojiPanel() {
 
 function buildStickerPanel() {
   const p = $('stickerPanel');
-  p.innerHTML = `<div class="ph"><span>ملصقات</span><button id="stickerClose">قفل</button></div>
+  p.innerHTML = `<div class="ph">
+      <button id="newSticker" class="newstick">＋ إنشاء ملصق</button>
+      <span>ملصقات</span>
+      <button id="stickerClose">قفل</button>
+    </div>
+    <div id="myStickers"></div>
+    <div class="cat">ملصقات جاهزة</div>
     <div class="sgrid">${STICKERS.map(s => `<button data-s="${esc(s.id)}"><img src="${stickerSrc(s.id)}" alt=""><span>${esc(s.label)}</span></button>`).join('')}</div>`;
   p.querySelector('#stickerClose').addEventListener('click', () => p.classList.add('hidden'));
-  p.querySelectorAll('.sgrid button').forEach(b => b.addEventListener('click', () => {
+  p.querySelector('#newSticker').addEventListener('click', () => { const f = $('stickerFile'); if (f) f.click(); });
+  p.querySelectorAll('.sgrid button[data-s]').forEach(b => b.addEventListener('click', () => {
     sendMessage('sticker', b.dataset.s);
     p.classList.add('hidden');
   }));
+  renderMyStickers();
 }
+
+function renderMyStickers() {
+  const box = $('myStickers');
+  if (!box) return;
+  const list = myStickers();
+  if (!list.length) {
+    box.innerHTML = '<div class="cat">ملصقاتي</div><div class="mystickempty">لسه مفيش ملصقات من عندك. دوس «إنشاء ملصق» واختار صورة من معرضك، وهتتحفظ هنا على طول.</div>';
+    return;
+  }
+  box.innerHTML = '<div class="cat">ملصقاتي</div><div class="sgrid">' + list.map(s =>
+    '<div class="mine"><button data-mine="' + esc(s.id) + '"><img src="' + s.img + '" alt=""></button>' +
+    '<button class="del" data-del="' + esc(s.id) + '" aria-label="مسح">✕</button></div>'
+  ).join('') + '</div>';
+  box.querySelectorAll('[data-mine]').forEach(b => b.addEventListener('click', () => {
+    const st = myStickers().find(x => x.id === b.dataset.mine);
+    if (!st) return;
+    sendMessage('sticker', 'custom', { i: st.img });
+    $('stickerPanel').classList.add('hidden');
+  }));
+  box.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (!confirm('تمسح الملصق ده؟')) return;
+    saveMyStickers(myStickers().filter(x => x.id !== b.dataset.del));
+    renderMyStickers();
+  }));
+}
+
+const sfEl = $('stickerFile');
+if (sfEl) sfEl.addEventListener('change', async (e) => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  toast('بجهز الملصق…', 1500);
+  try {
+    const img = await makeSticker(f);
+    const list = myStickers();
+    list.unshift({ id: rand(10), img: img, ts: now() });
+    if (!saveMyStickers(list.slice(0, 40))) return;
+    renderMyStickers();
+    toast('الملصق اتعمل ✅ دوس عليه عشان تبعته');
+  } catch (err) {
+    toast('مش عارف أفتح الصورة دي، جرب صورة تانية');
+  }
+});
 
 $('btnEmoji').addEventListener('click', () => {
   const open = !$('emojiPanel').classList.contains('hidden');

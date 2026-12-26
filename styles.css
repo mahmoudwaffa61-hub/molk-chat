@@ -144,6 +144,12 @@ header .who small{display:block;font-weight:500;color:#8696a0;font-size:12px;mar
 .egrid button{scroll-margin-top:48px;border:0;background:transparent;font-size:26px;padding:6px 0;border-radius:10px;cursor:pointer;line-height:1.1}
 .egrid button:active{background:#202c33}
 .sgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:10px;padding:12px}
+.ph .newstick{border:0;background:#25d366;color:#04220f;font-weight:800;font-size:12.5px;padding:7px 12px;border-radius:999px;font-family:inherit}
+.mystickempty{color:#8696a0;font-size:12px;line-height:1.6;padding:2px 14px 10px}
+.sgrid .mine{position:relative}
+.sgrid .mine button{border:0;background:#182229;border-radius:16px;padding:0;cursor:pointer;display:block;width:100%}
+.sgrid .mine img{width:100%;aspect-ratio:1;border-radius:16px;display:block;object-fit:cover}
+.sgrid .mine .del{position:absolute;top:-6px;inset-inline-start:-6px;width:24px;height:24px;border-radius:50%;background:#ff5a5a;color:#fff;border:2px solid #111b21;font-size:11px;line-height:1;display:grid;place-items:center;padding:0;font-family:inherit}
 .sgrid button{border:0;background:#182229;border-radius:16px;padding:8px;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px}
 .sgrid img{width:100%;aspect-ratio:1;border-radius:12px;display:block}
 .sgrid span{font-size:11px;color:#8696a0;font-weight:700}
