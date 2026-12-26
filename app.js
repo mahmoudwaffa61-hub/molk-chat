@@ -127,6 +127,137 @@ function convoOf(id, create) {
   return state.convos[id] || null;
 }
 
+/* ---------------- encryption ----------------
+   Each device makes an ECDH P-256 key pair and keeps the private half in IndexedDB.
+   The public half is published on the account's key topic. A conversation key is
+   ECDH(my private, their public) -> AES-GCM-256, so the broker only ever carries
+   ciphertext. Nothing secret ships in the site's JavaScript.
+   ------------------------------------------------------------------ */
+const IDB_NAME = 'molkchat.keys';
+const PEER_KEYS_LS = 'molkchat.peerkeys';
+const convKeys = {};
+let myKeys = null;
+
+const b64 = (buf) => {
+  const bytes = new Uint8Array(buf);
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+  return btoa(out);
+};
+const unb64 = (str) => {
+  const bin = atob(str);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+};
+const cryptoOK = () => !!(window.crypto && window.crypto.subtle && window.indexedDB);
+
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(IDB_NAME, 1);
+    r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains('k')) r.result.createObjectStore('k'); };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+function idbGet(k) {
+  return idb().then(db => new Promise((res, rej) => {
+    const t = db.transaction('k', 'readonly').objectStore('k').get(k);
+    t.onsuccess = () => res(t.result);
+    t.onerror = () => rej(t.error);
+  }));
+}
+function idbSet(k, v) {
+  return idb().then(db => new Promise((res, rej) => {
+    const tx = db.transaction('k', 'readwrite');
+    tx.objectStore('k').put(v, k);
+    tx.oncomplete = () => res(true);
+    tx.onerror = () => rej(tx.error);
+  }));
+}
+
+async function ensureKeys() {
+  if (myKeys) return myKeys;
+  if (!cryptoOK()) return null;
+  try {
+    let st = await idbGet('me');
+    if (!st || !st.priv) {
+      const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey']);
+      st = { priv: kp.privateKey, pub: kp.publicKey };
+      await idbSet('me', st);
+    }
+    myKeys = st;
+    return st;
+  } catch (e) { return null; }
+}
+
+async function myPubJwk() {
+  const st = await ensureKeys();
+  if (!st) return null;
+  const j = await crypto.subtle.exportKey('jwk', st.pub);
+  return { kty: 'EC', crv: 'P-256', x: j.x, y: j.y };
+}
+
+async function publishKey() {
+  if (!client || !mqttUp || !uid()) return;
+  const jwk = await myPubJwk();
+  if (!jwk) return;
+  client.publish(NS + '/keys/' + uid(), JSON.stringify(jwk), { qos: 1, retain: true });
+}
+
+function peerKeyCache() { try { return JSON.parse(localStorage.getItem(PEER_KEYS_LS) || '{}') || {}; } catch (e) { return {}; } }
+function rememberPeerKey(u, jwk) {
+  if (!u || !jwk || !jwk.x) return;
+  const m = peerKeyCache();
+  m[u] = { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y };
+  try { localStorage.setItem(PEER_KEYS_LS, JSON.stringify(m)); } catch (e) { }
+}
+
+async function peerJwk(u) {
+  const cached = peerKeyCache()[u];
+  if (cached && cached.x) return cached;
+  const got = await readRetained(NS + '/keys/' + u, 1500);
+  if (got && got.x && got.y) { rememberPeerKey(u, got); return got; }
+  return null;
+}
+
+async function convKey(peerUid) {
+  if (convKeys[peerUid]) return convKeys[peerUid];
+  const st = await ensureKeys();
+  if (!st) return null;
+  const jwk = await peerJwk(peerUid);
+  if (!jwk) return null;
+  const pub = await crypto.subtle.importKey('jwk', { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y, ext: true }, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const key = await crypto.subtle.deriveKey({ name: 'ECDH', public: pub }, st.priv, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  convKeys[peerUid] = key;
+  return key;
+}
+
+async function seal(peerUid, obj) {
+  try {
+    const key = await convKey(peerUid);
+    if (!key) return null;
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = new TextEncoder().encode(JSON.stringify(obj));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, data);
+    return { iv: b64(iv), ct: b64(ct) };
+  } catch (e) { return null; }
+}
+
+async function unseal(peerUid, env) {
+  const key = await convKey(peerUid);
+  if (!key) return null;
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(env.iv) }, key, unb64(env.ct));
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+
+/* who a message in this conversation is encrypted to */
+function convPeerUid(id) {
+  if (convIsBot(id)) return uid();
+  const c = convoOf(id);
+  return c && c.peer ? c.peer.uid : '';
+}
+
 /* ---------------- MQTT ---------------- */
 function connectMqtt() {
   if (client) return;
@@ -140,6 +271,7 @@ function connectMqtt() {
     wireSubs();
     publishPresence();
     publishProfile();
+    publishKey();
     flushOutbox();
   });
   client.on('close', () => { mqttUp = false; });
@@ -157,11 +289,12 @@ function sub(topic) {
 function wireSubs() {
   if (!uid()) return;
   sub(NS + '/dir/i/' + uid());
+  sub(NS + '/keys/' + uid());
   Object.keys(state.convos).forEach(id => {
     const c = state.convos[id];
     sub(NS + '/dm/' + id);
     sub(NS + '/h/' + id);
-    if (c.peer.uid) sub(NS + '/pres/' + c.peer.uid);
+    if (c.peer.uid) { sub(NS + '/pres/' + c.peer.uid); sub(NS + '/keys/' + c.peer.uid); }
   });
 }
 
@@ -210,9 +343,10 @@ function publishSnapshot(convId, immediate) {
   const go = () => {
     if (!client || !mqttUp) return;
     let kept = 0;
-    const m = c.msgs.slice(-HIST_CAP).map(x => {
+    const m = c.msgs.filter(x => !x.pending).slice(-HIST_CAP).map(x => {
       const o = { id: x.id, f: x.f, n: x.n, k: x.k, x: x.x, ts: x.ts };
-      if (x.i) { if (kept < 8) { o.i = x.i; kept++; } else { o.x = 'custom'; } }
+      if (x.e === '1') { o.e = '1'; o.iv = x.iv; o.ct = x.ct; delete o.x; delete o.k; }
+      else if (x.i) { if (kept < 8) { o.i = x.i; kept++; } else { o.x = 'custom'; } }
       return o;
     });
     let payload = JSON.stringify({ m });
@@ -249,6 +383,7 @@ async function afterLogin() {
   renderList();
   wireSubs();
   publishPresence();
+  ensureKeys().then(() => publishKey());
   flushOutbox();
 
   if (pendingProfile) {
@@ -382,7 +517,12 @@ function renderList() {
   $('emptyList').classList.toggle('hidden', list.length > 0);
   wrap.innerHTML = list.map(({ id, c, bot: isBot }) => {
     const last = c.msgs[c.msgs.length - 1];
-    const pv = !last ? 'ابدأ الكلام' : (last.k === 'sticker' ? '🏷️ ملصق' : last.x);
+    const pv = !last ? 'ابدأ الكلام'
+      : last.pending ? '⏳ مستنية المفتاح'
+        : last.locked ? '🔒 رسالة مشفرة'
+          : (last.e === '1' && last.x == null) ? '🔒 رسالة'
+            : last.k === 'sticker' ? '🏷️ ملصق'
+              : last.x;
     const mine = last && last.f === uid() ? 'أنت: ' : '';
     return `<div class="convo" data-id="${esc(id)}">
       <div class="avatar${isBot ? ' bot' : ''}">${isBot ? 'AI' : esc((c.peer.name || c.peer.user || '؟').slice(0, 1).toUpperCase())}</div>
@@ -478,6 +618,14 @@ function renderChat() {
     const d = dayStr(m.ts);
     if (d !== lastDay) { html += `<div class="day">${esc(d)}</div>`; lastDay = d; }
     const mine = m.f === uid();
+    if (m.locked) {
+      html += `<div class="row ${mine ? 'me' : ''}"><div class="bub locked">🔒 رسالة مشفرة، مش مفتوحة على الجهاز ده<span class="mt">${timeStr(m.ts)}</span></div></div>`;
+      return;
+    }
+    if (m.e === '1' && m.x == null) {
+      html += `<div class="row ${mine ? 'me' : ''}"><div class="bub">…<span class="mt">${timeStr(m.ts)}</span></div></div>`;
+      return;
+    }
     if (m.k === 'sticker') {
       const s = stickerById(m.x);
       const imgSrc = m.i ? m.i : stickerSrc(m.x);
@@ -485,10 +633,10 @@ function renderChat() {
       html += `<div class="row ${mine ? 'me' : ''}"><div class="bub sticker">
         <img src="${imgSrc}" alt="ملصق" draggable="false">
         ${capHtml}
-        <div class="mt">${timeStr(m.ts)}${mine ? (m.ack ? '<span class="tick">✓✓</span>' : '<span class="tick">✓</span>') : ''}</div>
+        <div class="mt">${timeStr(m.ts)}${mine ? (m.pending ? '<span class="tick pending">⏳</span>' : (m.ack ? '<span class="tick">✓✓</span>' : '<span class="tick">✓</span>')) : ''}</div>
       </div></div>`;
     } else {
-      html += `<div class="row ${mine ? 'me' : ''}"><div class="bub">${esc(m.x)}<span class="mt">${timeStr(m.ts)}${mine ? (m.ack ? '<span class="tick">✓✓</span>' : '<span class="tick">✓</span>') : ''}</span></div></div>`;
+      html += `<div class="row ${mine ? 'me' : ''}"><div class="bub">${esc(m.x)}<span class="mt">${timeStr(m.ts)}${mine ? (m.pending ? '<span class="tick pending">⏳</span>' : (m.ack ? '<span class="tick">✓✓</span>' : '<span class="tick">✓</span>')) : ''}</span></div></div>`;
     }
   });
   if (typing[openConv]) {
@@ -501,9 +649,10 @@ function renderChat() {
 }
 
 /* ---------------- sending ---------------- */
-function sendMessage(kind, value, extra) {
+async function sendMessage(kind, value, extra) {
   const c = convoOf(openConv);
   if (!c || !client || !mqttUp) { toast('النت لسه بيوصل، حاول كمان لحظة'); return; }
+  const id = openConv;
   const m = Object.assign({ id: rand(16), f: uid(), n: state.me.name || state.me.user, k: kind, x: value, ts: now() }, extra || {});
   c.msgs.push(m);
   c.last = m.ts;
@@ -512,9 +661,69 @@ function sendMessage(kind, value, extra) {
   saveState();
   renderChat();
   renderList();
-  client.publish(NS + '/dm/' + openConv, JSON.stringify(m), { qos: 1 });
-  publishSnapshot(openConv, true);
-  if (convIsBot(openConv) && kind === 'text') aiReply(openConv);
+  await deliver(m, id);
+  if (convIsBot(id) && kind === 'text') aiReply(id);
+}
+
+/* encrypt, then publish. If the other side's key has not arrived yet the message is
+   kept, shown as waiting, and sent the moment their key shows up. */
+async function deliver(m, id) {
+  const c = convoOf(id);
+  if (!c) return;
+  const peer = convPeerUid(id);
+  const env = peer ? await seal(peer, { k: m.k, x: m.x, i: m.i || null, n: m.n }) : null;
+  if (!env) {
+    m.pending = 1;
+    saveState();
+    if (openConv === id) renderChat();
+    if (peer && peer !== uid()) { sub(NS + '/keys/' + peer); watchForPeerKey(id, peer); }
+    return;
+  }
+  m.pending = 0;
+  m.e = '1';
+  m.iv = env.iv;
+  m.ct = env.ct;
+  saveState();
+  const out = { id: m.id, f: m.f, ts: m.ts, e: '1', iv: env.iv, ct: env.ct };
+  if (client && mqttUp) client.publish(NS + '/dm/' + id, JSON.stringify(out), { qos: 1 });
+  publishSnapshot(id, true);
+  if (openConv === id) renderChat();
+  renderList();
+}
+
+const keyWatch = {};
+function watchForPeerKey(id, peer) {
+  if (keyWatch[id]) return;
+  let tries = 0;
+  const tick = async () => {
+    const jwk = await peerJwk(peer);
+    if (jwk) {
+      delete keyWatch[id];
+      delete convKeys[peer];
+      const c = convoOf(id);
+      if (c) {
+        const pend = c.msgs.filter(m => m.pending && m.f === uid());
+        for (const m of pend) await deliver(m, id);
+      }
+      return;
+    }
+    tries++;
+    if (tries === 4) toast('صاحبك لسه مفتوحش النسخة الجديدة. الرسالة محفوظة وهتتبعت أول ما يفتح.', 4500);
+    if (tries > 24) { delete keyWatch[id]; return; }
+    keyWatch[id] = setTimeout(tick, 2500);
+  };
+  keyWatch[id] = setTimeout(tick, 1200);
+}
+
+function onPeerKey(peerUid, jwk) {
+  if (!peerUid || !jwk || !jwk.x) return;
+  rememberPeerKey(peerUid, jwk);
+  delete convKeys[peerUid];
+  Object.entries(state.convos).forEach(([id, c]) => {
+    if (c.peer && c.peer.uid === peerUid) {
+      c.msgs.filter(m => m.pending && m.f === uid()).forEach(m => deliver(m, id));
+    }
+  });
 }
 
 function flushOutbox(onlyId) {
@@ -528,6 +737,11 @@ function flushOutbox(onlyId) {
     c.out.slice().forEach(mid => {
       const m = c.msgs.find(x => x.id === mid);
       if (!m) return;
+      if (m.pending) { deliver(m, id); return; }
+      if (m.e === '1' && m.iv && m.ct) {
+        client.publish(NS + '/dm/' + id, JSON.stringify({ id: m.id, f: m.f, ts: m.ts, e: '1', iv: m.iv, ct: m.ct }), { qos: 1 });
+        return;
+      }
       const outMsg = { id: m.id, f: m.f, n: m.n, k: m.k, x: m.x, ts: m.ts };
       if (m.i) outMsg.i = m.i;
       client.publish(NS + '/dm/' + id, JSON.stringify(outMsg), { qos: 1 });
@@ -544,6 +758,7 @@ function onMqtt(topic, payload) {
   try { d = JSON.parse(payload.toString() || 'null'); } catch (e) { return; }
   if (!d) return;
   if (kind === 'pres') { onPresence(id, d); return; }
+  if (kind === 'keys') { if (id !== uid()) onPeerKey(id, d); return; }
   if (kind === 'dm') { onDm(id, d); return; }
   if (kind === 'h') { onSnap(id, d); return; }
 }
@@ -582,9 +797,16 @@ function onDm(id, d) {
       if (p && p.un) { c.peer.user = p.un; if (p.n) c.peer.name = p.n; saveState(); renderList(); if (openConv === id) $('peerName').textContent = c.peer.name; }
     });
   }
-  const msg = { id: d.id, f: d.f, n: d.n || '', k: d.k === 'sticker' ? 'sticker' : 'text', x: String(d.x == null ? '' : d.x).slice(0, 2000), ts: d.ts || now(), ack: 1 };
-  if (typeof d.i === 'string' && d.i.slice(0, 11) === 'data:image/' && d.i.length < 90000) msg.i = d.i;
+  const isEnv = d.e === '1' && d.iv && d.ct;
+  const msg = { id: d.id, f: d.f, n: d.n || '', ts: d.ts || now(), ack: 1 };
+  if (isEnv) { msg.e = '1'; msg.iv = d.iv; msg.ct = d.ct; }
+  else {
+    msg.k = d.k === 'sticker' ? 'sticker' : 'text';
+    msg.x = String(d.x == null ? '' : d.x).slice(0, 2000);
+    if (typeof d.i === 'string' && d.i.slice(0, 11) === 'data:image/' && d.i.length < 90000) msg.i = d.i;
+  }
   c.msgs.push(msg);
+  if (isEnv) decryptMsg(id, msg);
   c.msgs.sort((a, b) => a.ts - b.ts);
   c.last = Math.max(c.last || 0, msg.ts);
   if (d.f !== uid()) {
@@ -598,6 +820,23 @@ function onDm(id, d) {
   if (convIsBot(id) && d.f !== BOT_UID && aiKey()) aiReply(id);
 }
 
+async function decryptMsg(id, m) {
+  const peer = convPeerUid(id);
+  try {
+    const pt = peer ? await unseal(peer, m) : null;
+    if (!pt) { m.locked = 1; }
+    else {
+      m.k = pt.k === 'sticker' ? 'sticker' : 'text';
+      m.x = String(pt.x == null ? '' : pt.x).slice(0, 2000);
+      if (pt.i) m.i = pt.i;
+      if (pt.n && !m.n) m.n = pt.n;
+    }
+  } catch (e) { m.locked = 1; }
+  saveState();
+  if (openConv === id) renderChat();
+  renderList();
+}
+
 function onSnap(id, d) {
   if (!d.m || !Array.isArray(d.m)) return;
   const c = convoOf(id, true);
@@ -605,9 +844,15 @@ function onSnap(id, d) {
   d.m.forEach(m => {
     if (!m || !m.id || !m.f) return;
     if (c.msgs.some(x => x.id === m.id)) return;
-    const sm = { id: m.id, f: m.f, n: m.n || '', k: m.k === 'sticker' ? 'sticker' : 'text', x: String(m.x == null ? '' : m.x).slice(0, 2000), ts: m.ts || now(), ack: 1 };
-    if (typeof m.i === 'string' && m.i.slice(0, 11) === 'data:image/' && m.i.length < 90000) sm.i = m.i;
+    const sm = { id: m.id, f: m.f, n: m.n || '', ts: m.ts || now(), ack: 1 };
+    if (m.e === '1' && m.iv && m.ct) { sm.e = '1'; sm.iv = m.iv; sm.ct = m.ct; }
+    else {
+      sm.k = m.k === 'sticker' ? 'sticker' : 'text';
+      sm.x = String(m.x == null ? '' : m.x).slice(0, 2000);
+      if (typeof m.i === 'string' && m.i.slice(0, 11) === 'data:image/' && m.i.length < 90000) sm.i = m.i;
+    }
     c.msgs.push(sm);
+    if (sm.e) decryptMsg(id, sm);
     if (!c.peer.uid && m.f !== uid()) {
       c.peer = { uid: m.f, name: m.n || 'صاحبك', user: '' };
       readRetained(NS + '/dir/i/' + m.f).then(p => { if (p && p.un) { c.peer.user = p.un; saveState(); renderList(); } });
@@ -766,7 +1011,14 @@ async function aiReply(id) {
     cc.msgs.push(reply);
     cc.last = reply.ts;
     saveState();
-    if (client && mqttUp) client.publish(NS + '/dm/' + id, JSON.stringify(reply), { qos: 1 });
+    const env = await seal(convPeerUid(id) || uid(), { k: 'text', x: reply.x, n: reply.n });
+    if (env) { reply.e = '1'; reply.iv = env.iv; reply.ct = env.ct; }
+    if (client && mqttUp) {
+      const out = env
+        ? { id: reply.id, f: BOT_UID, ts: reply.ts, e: '1', iv: env.iv, ct: env.ct }
+        : { id: reply.id, f: BOT_UID, n: reply.n, k: 'text', x: reply.x, ts: reply.ts };
+      client.publish(NS + '/dm/' + id, JSON.stringify(out), { qos: 1 });
+    }
     publishSnapshot(id, true);
   }
   if (openConv === id) { renderChat(); renderPresence(); }

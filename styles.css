@@ -100,6 +100,8 @@ header .who small{display:block;font-weight:500;color:#8696a0;font-size:12px;mar
 .keybar{display:flex;justify-content:center;margin:2px 0 10px}
 .keybar button{border:1px dashed #2f4a52;background:#16232b;color:#9fb0b8;font-family:inherit;font-size:12.5px;padding:8px 14px;border-radius:999px;cursor:pointer}
 .keybar button:active{background:#1f2c33}
+.bub.locked{background:#182229;color:#9fb0b8;font-size:13px;max-width:72%}
+.tick.pending{color:#8696a0}
 .bub.typingbub{background:#202c33;color:#8696a0;font-size:14px}
 .dots i{font-style:normal;animation:blink 1.2s infinite}
 .dots i:nth-child(2){animation-delay:.2s}
