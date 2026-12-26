@@ -783,8 +783,21 @@ function askUsername() {
 }
 
 /* ---------------- boot ---------------- */
+function fixVh() {
+  const vv = window.visualViewport;
+  const h = Math.round((vv ? vv.height : window.innerHeight) * 100) / 100;
+  document.documentElement.style.setProperty('--vh', h + 'px');
+  if (openConv) setTimeout(() => { const b = $('msgs'); if (b) b.scrollTop = b.scrollHeight; }, 60);
+}
 (function boot() {
   loadState();
+  fixVh();
+  window.addEventListener('resize', fixVh);
+  window.addEventListener('orientationchange', () => setTimeout(fixVh, 250));
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', fixVh);
+    window.visualViewport.addEventListener('scroll', fixVh);
+  }
   buildEmojiPanel();
   buildStickerPanel();
   connectMqtt();
