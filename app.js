@@ -784,9 +784,13 @@ function askUsername() {
 
 /* ---------------- boot ---------------- */
 function fixVh() {
+  // The root is a fixed box pinned to the visible viewport by CSS. This only ever CLAMPS it:
+  // if the browser reports a visible height smaller than the box, we shrink to it, so the
+  // composer (the last flex child) can never end up below the fold. It never grows the box.
+  const app = $('app');
   const vv = window.visualViewport;
-  const h = Math.round((vv ? vv.height : window.innerHeight) * 100) / 100;
-  document.documentElement.style.setProperty('--vh', h + 'px');
+  const h = Math.round((vv && vv.height) || window.innerHeight || 0);
+  if (h > 240) app.style.maxHeight = h + 'px';
   if (openConv) setTimeout(() => { const b = $('msgs'); if (b) b.scrollTop = b.scrollHeight; }, 60);
 }
 (function boot() {
@@ -798,6 +802,12 @@ function fixVh() {
     window.visualViewport.addEventListener('resize', fixVh);
     window.visualViewport.addEventListener('scroll', fixVh);
   }
+  const inpEl = $('inp');
+  if (inpEl) {
+    inpEl.addEventListener('focus', () => { fixVh(); setTimeout(fixVh, 350); setTimeout(fixVh, 700); });
+    inpEl.addEventListener('blur', () => { setTimeout(fixVh, 300); });
+  }
+  setTimeout(fixVh, 400);
   buildEmojiPanel();
   buildStickerPanel();
   connectMqtt();
