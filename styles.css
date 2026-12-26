@@ -91,7 +91,7 @@ header .who small{display:block;font-weight:500;color:#8696a0;font-size:12px;mar
 }
 .row.me .bub{background:#005c4b}
 .bub .mt{font-size:10.5px;color:rgba(233,237,239,.55);margin-inline-start:8px;float:inline-end;margin-top:4px;white-space:nowrap}
-.bub.sticker{background:transparent;padding:0}
+.bub.sticker,.row.me .bub.sticker{background:transparent;padding:0}
 .bub.sticker img{width:170px;height:170px;display:block;border-radius:16px}
 .bub.sticker .cap{
   margin-top:6px;text-align:center;font-size:13px;font-weight:800;color:#e9edef;
