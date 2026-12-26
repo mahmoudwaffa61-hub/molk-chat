@@ -627,7 +627,7 @@ async function aiReply(id) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        system_instruction: { parts: [{ text: AI_SYS }] },
+        systemInstruction: { parts: [{ text: AI_SYS }] },
         contents: contents,
         generationConfig: { temperature: 0.9, maxOutputTokens: 600 }
       })
