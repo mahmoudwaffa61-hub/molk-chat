@@ -625,19 +625,82 @@ function onSnap(id, d) {
 /* ---------------- AI Chat bot ---------------- */
 const typing = {};
 const aiBusy = {};
+const AI_MODELS_LS = 'molkchat.aimodels3';
 
-async function aiModel(key) {
-  const cached = localStorage.getItem(AI_MODEL_LS);
-  if (cached) return cached;
+function aiError(status, data) {
+  const e = new Error(((data && data.error && data.error.message) || ('HTTP ' + status)));
+  e.status = status;
+  e.code = (data && data.error && data.error.status) || '';
+  return e;
+}
+
+function aiErrorText(e) {
+  const code = String((e && e.code) || '');
+  const status = e && e.status;
+  const msg = String((e && e.message) || '');
+  let why;
+  if (code === 'API_KEY_INVALID' || /API key not valid/i.test(msg)) why = 'جوجل رافض المفتاح نفسه';
+  else if (status === 403 || code === 'PERMISSION_DENIED') why = 'المفتاح مالوش صلاحية على Gemini';
+  else if (status === 429 || code === 'RESOURCE_EXHAUSTED') why = 'الحد المجاني خلص مؤقتاً، استنى دقيقة وجرب تاني';
+  else if (status === 404 || code === 'NOT_FOUND') why = 'الموديل مش متاح للمفتاح ده';
+  else if (code.indexOf('EMPTY') === 0) why = 'جوجل رد من غير كلام (' + code.slice(6) + ')';
+  else if (status === 400) why = 'جوجل رفض الطلب';
+  else if (/Failed to fetch|NetworkError|Load failed|ERR_/i.test(msg)) why = 'مش قادر أوصل لجوجل من المتصفح';
+  else why = 'حصلت مشكلة';
+  const tag = code ? ' · ' + code.slice(0, 40) : (status ? ' · ' + status : '');
+  return 'معلش، مش قادر أرد دلوقتي: ' + why + tag;
+}
+
+/* ask Google which models this key can actually use, best first */
+async function aiModels(key) {
+  try {
+    const cached = JSON.parse(localStorage.getItem(AI_MODELS_LS) || 'null');
+    if (Array.isArray(cached) && cached.length) return cached;
+  } catch (e) { }
   const r = await fetch(GEMINI + '/models?key=' + encodeURIComponent(key));
-  const d = await r.json();
-  if (!r.ok) throw new Error((d.error && d.error.message) || ('HTTP ' + r.status));
-  const models = (d.models || []).filter(m => (m.supportedGenerationMethods || []).indexOf('generateContent') >= 0);
-  if (!models.length) throw new Error('no model');
-  const pick = models.find(m => /2\.5-flash/.test(m.name)) || models.find(m => /flash/.test(m.name)) || models[0];
-  const name = pick.name.replace(/^models\//, '');
-  localStorage.setItem(AI_MODEL_LS, name);
-  return name;
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw aiError(r.status, d);
+  const names = (d.models || [])
+    .filter(m => (m.supportedGenerationMethods || []).indexOf('generateContent') >= 0)
+    .map(m => String(m.name || '').replace(/^models\//, ''))
+    .filter(Boolean);
+  const order = [];
+  // Google retires models for new keys: 2.5-flash and 2.0-flash now answer 404 to a fresh key.
+  ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3-flash-preview'].forEach(n => { if (names.indexOf(n) >= 0) order.push(n); });
+  names.forEach(n => { if (/flash-lite/.test(n) && order.indexOf(n) < 0) order.push(n); });
+  names.forEach(n => { if (/flash/.test(n) && order.indexOf(n) < 0 && !/image|tts|audio|live|computer/.test(n)) order.push(n); });
+  if (!order.length) names.slice(0, 3).forEach(n => order.push(n));
+  if (!order.length) { const e = new Error('no model'); e.code = 'NO_MODEL'; throw e; }
+  try { localStorage.setItem(AI_MODELS_LS, JSON.stringify(order)); } catch (e) { }
+  return order;
+}
+
+async function aiGenerate(key, model, contents) {
+  const url = GEMINI + '/models/' + model + ':generateContent?key=' + encodeURIComponent(key);
+  const payload = JSON.stringify({
+    systemInstruction: { parts: [{ text: AI_SYS }] },
+    contents: contents,
+    generationConfig: { temperature: 0.9, maxOutputTokens: 900 }
+  });
+  const call = async () => {
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload });
+    const d = await r.json().catch(() => ({}));
+    return { r, d };
+  };
+  const res = await call();
+  if (!res.r.ok) throw aiError(res.r.status, res.d);
+  const pick = (x) => {
+    const c = (x.candidates || [])[0] || {};
+    return { text: ((c.content && c.content.parts) || []).map(p => p.text || '').join('').trim(), finish: c.finishReason || '' };
+  };
+  let got = pick(res.d);
+  if (!got.text) {
+    const second = await call();
+    if (!second.r.ok) throw aiError(second.r.status, second.d);
+    got = pick(second.d);
+    if (!got.text) { const e = aiError(200, second.d); e.code = 'EMPTY:' + (got.finish || 'unknown'); throw e; }
+  }
+  return got.text;
 }
 
 function askAiKey() {
@@ -648,9 +711,10 @@ function askAiKey() {
       if (k.length < 20) { toast('المفتاح قصير، اتأكد إنك نسخته كله'); return false; }
       try {
         localStorage.removeItem(AI_MODEL_LS);
-        await aiModel(k);
+        localStorage.removeItem(AI_MODELS_LS);
+        await aiModels(k);
       } catch (e) {
-        toast('المفتاح مش مقبول، اتأكد منه وحاول تاني');
+        toast('المفتاح مش مقبول: ' + aiErrorText(e));
         return false;
       }
       try { localStorage.setItem(AI_KEY_LS, k); } catch (e) { }
@@ -674,29 +738,29 @@ async function aiReply(id) {
   if (openConv === id) { renderChat(); renderPresence(); }
   let out = '';
   try {
-    const model = await aiModel(key);
+    const models = await aiModels(key);
     const contents = thread.map(m => ({ role: m.f === BOT_UID ? 'model' : 'user', parts: [{ text: m.x }] }));
-    const res = await fetch(GEMINI + '/models/' + model + ':generateContent?key=' + encodeURIComponent(key), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: AI_SYS }] },
-        contents: contents,
-        generationConfig: { temperature: 0.9, maxOutputTokens: 600 }
-      })
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + res.status));
-    const cand = (data.candidates || [])[0] || {};
-    const parts = (cand.content && cand.content.parts) || [];
-    out = parts.map(p => p.text || '').join('').trim();
-    if (!out) throw new Error('empty');
+    while (contents.length && contents[0].role === 'model') contents.shift();
+    if (!contents.length) throw Object.assign(new Error('no user turn'), { code: 'NO_TURN' });
+    let lastErr = null;
+    for (let i = 0; i < Math.min(4, models.length); i++) {
+      try {
+        out = await aiGenerate(key, models[i], contents);
+        if (out) break;
+      } catch (e) {
+        lastErr = e;
+        if (e.status === 404 || e.status === 503 || e.code === 'NOT_FOUND' || e.code === 'UNAVAILABLE') continue;
+        throw e;
+      }
+    }
+    if (!out) throw lastErr || Object.assign(new Error('empty'), { code: 'EMPTY' });
   } catch (e) {
-    out = 'معلش، مش قادر أرد دلوقتي. جرب تاني كمان شوية.';
+    try { console.error('[AI Chat]', (e && e.code) || '', (e && e.status) || '', (e && e.message) || ''); } catch (_) { }
+    out = aiErrorText(e);
   }
   aiBusy[id] = false;
   typing[id] = false;
-  const reply = { id: rand(16), f: BOT_UID, n: BOT_NAME, k: 'text', x: out.slice(0, 2000), ts: now(), ack: 1 };
+  const reply = { id: rand(16), f: BOT_UID, n: BOT_NAME, k: 'text', x: String(out).slice(0, 2000), ts: now(), ack: 1 };
   const cc = convoOf(id);
   if (cc) {
     cc.msgs.push(reply);
